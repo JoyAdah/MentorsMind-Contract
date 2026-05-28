@@ -12,11 +12,19 @@ This repository contains the Soroban smart contracts that power the MentorMinds 
 
 ## 📘 Documentation Hub
 
-- Deployment: `docs/DEPLOYMENT_GUIDE.md`
-- State transitions: `docs/STATE_MACHINE.md`
-- Architecture: `ARCHITECTURE.md`
-- Troubleshooting: `docs/TROUBLESHOOTING.md`
-- FAQ: `docs/FAQ.md`
+| Document | Purpose |
+|----------|---------|
+| `docs/TYPES.md` | All contract types, enums, structs with field constraints and examples |
+| `docs/DEPLOYMENT_GUIDE.md` | Deployment workflow for testnet and mainnet |
+| `docs/STATE_MACHINE.md` | Escrow and subscription state transition diagrams |
+| `docs/INTEGRATION_GUIDE.md` | How to integrate with the escrow contract from a backend |
+| `docs/API.md` | Full function reference with parameter types |
+| `docs/ERRORS.md` | Error codes and remediation steps |
+| `docs/TROUBLESHOOTING.md` | Common issues and fixes |
+| `docs/FAQ.md` | Frequently asked questions |
+| `ARCHITECTURE.md` | System architecture and contract dependency graph |
+| `BENCHMARKS.md` | CPU instruction counts and performance targets |
+| `SECURITY.md` | Security model and threat mitigations |
 
 ## 📋 Prerequisites
 
@@ -97,14 +105,57 @@ Manages secure payment escrow for mentoring sessions.
 - Time-based auto-release
 - Refund support for cancellations
 
-**Functions**:
-- `create_escrow(mentor, learner, amount, session_id)`
-- `release_funds(escrow_id)`
-- `dispute(escrow_id, reason)`
-- `resolve_dispute(escrow_id, decision)`
-- `refund(escrow_id)`
+**Core functions**:
 
-### 2. Multi-Sig Wallet
+| Function | Auth | Description |
+|----------|------|-------------|
+| `initialize(admin, treasury, fee_bps, approved_tokens, auto_release_delay_secs)` | — | One-time setup; `fee_bps` ≤ 1000 (10%) |
+| `create_escrow(mentor, learner, amount, session_id, token, session_end_time, total_sessions)` | learner | Locks funds; returns `escrow_id` |
+| `release_funds(caller, escrow_id)` | learner or admin | Pays mentor minus fee; fee → treasury |
+| `release_partial(caller, escrow_id)` | learner or admin | Releases `amount / total_sessions` for one session |
+| `try_auto_release(escrow_id)` | permissionless | Releases after `session_end_time + auto_release_delay` |
+| `dispute(caller, escrow_id, reason)` | mentor or learner | Transitions escrow to `Disputed` |
+| `resolve_dispute(escrow_id, mentor_pct)` | admin | Splits escrowed funds: `mentor_pct` % to mentor, remainder to learner |
+| `refund(escrow_id)` | admin | Returns full amount to learner from `Active` or `Disputed` state |
+| `get_escrow(escrow_id)` | — | Returns full `Escrow` struct |
+| `get_escrows_by_mentor(mentor, page, page_size)` | — | Paginated list of mentor's escrows (max 50/page) |
+| `get_escrows_by_learner(learner, page, page_size)` | — | Paginated list of learner's escrows |
+
+**Advanced creation**:
+- `create_escrow_usd(mentor, learner, usd_amount, token, total_sessions)` — oracle-priced USD escrow
+- `create_escrow_with_path_payment(learner, mentor, send_asset, send_max, dest_asset, dest_amount, path, total_sessions)` — cross-asset path payment
+
+**Fee mechanics**:
+- Static fee: stored in `fee_bps` (basis points). Call `update_fee` to change.
+- Dynamic fee: enabled via `set_dynamic_fee_enabled(true)`; reads MNT/USDC price from a liquidity pool and applies a tiered schedule (2–5%).
+- Fee is deducted at release time; no fee on `refund` or `resolve_dispute`.
+
+**Dispute resolution**:
+1. Either party calls `dispute(caller, escrow_id, reason)`.
+2. Both parties may submit off-chain evidence via the `DisputeEvidenceContract`.
+3. Admin calls `resolve_dispute(escrow_id, mentor_pct)` where `mentor_pct` ∈ [0, 100].
+   - `mentor_pct = 100` → full amount to mentor (equivalent to a normal release).
+   - `mentor_pct = 0` → full refund to learner.
+   - `mentor_pct = 50` → equal split.
+
+### 2. Dispute Evidence Contract (`contracts/dispute_evidence`)
+
+Allows the mentor or learner to attach off-chain evidence references to a
+disputed escrow during the 48-hour submission window.
+
+**Functions**:
+
+| Function | Auth | Description |
+|----------|------|-------------|
+| `initialize(admin, escrow_contract)` | admin | One-time setup |
+| `set_escrow_contract(admin, escrow_contract)` | admin | Update the linked escrow contract |
+| `submit_evidence(escrow_id, submitter, evidence_ref)` | mentor or learner | Attach an off-chain reference (IPFS CID, hash) |
+| `get_evidence(escrow_id)` | — | Returns all submitted evidence items |
+| `get_evidence_count(escrow_id)` | — | Returns count (0–5) |
+
+**Constraints**: max 5 items per escrow; submission window = 48 h after `session_end_time`.
+
+### 3. Multi-Sig Wallet (`multisig`)
 
 Multi-signature wallet for platform administration.
 
@@ -114,14 +165,7 @@ Multi-signature wallet for platform administration.
 - Time-lock for delayed execution
 - Emergency recovery procedures
 
-**Functions**:
-- `add_signer(address, weight)`
-- `remove_signer(address)`
-- `propose_transaction(to, amount, data)`
-- `approve_transaction(tx_id)`
-- `execute_transaction(tx_id)`
-
-### 3. Payment Router
+### 4. Payment Router (`contracts/payment_router`)
 
 Automated payment distribution and fee collection.
 
@@ -130,11 +174,6 @@ Automated payment distribution and fee collection.
 - Multi-recipient payments
 - Asset conversion support
 - Payment batching
-
-**Functions**:
-- `route_payment(from, to, amount, fee_percentage)`
-- `batch_payments(payments[])`
-- `calculate_fees(amount)`
 
 ## 🔨 Building Contracts
 

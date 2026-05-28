@@ -770,94 +770,74 @@ impl EscrowContract {
     ///
     /// Admin only. Can only be called on `Disputed` escrows.
     ///
-    /// - `mentor_pct`: percentage (0–100) of `escrow.amount` sent to the mentor.
-    ///   The remainder (`100 - mentor_pct`) goes to the learner. No platform fee
-    ///   is deducted — the full escrowed amount is split between the parties.
+    /// # Parameters
+    /// - `escrow_id`: ID of the disputed escrow to resolve.
+    /// - `mentor_pct`: percentage (0–100) of `escrow.amount` awarded to the mentor.
+    ///   The remainder (`100 - mentor_pct`) is returned to the learner.
+    ///   No platform fee is deducted on dispute resolution — the full amount is split.
     ///
-    /// Examples:
+    /// # Split examples
     /// - `mentor_pct = 100` → full amount to mentor, nothing to learner.
-    /// - `mentor_pct = 50`  → half to each party.
-    /// - `mentor_pct = 0`   → full amount to learner, nothing to mentor.
+    /// - `mentor_pct = 50`  → equal split.
+    /// - `mentor_pct = 0`   → full refund to learner.
     ///
-    /// Stores the mentor's share in `escrow.net_amount`, the learner's share
-    /// in `escrow.platform_fee` (repurposed as learner_amount for the resolved
-    /// state), and records `resolved_at` timestamp.
+    /// # Storage
+    /// After resolution `escrow.net_amount` holds the mentor's awarded share and
+    /// `escrow.platform_fee` is repurposed to hold the learner's share so both
+    /// values are inspectable on-chain.
     ///
-    /// Panics if:
-    /// - Contract is not initialized.
-    /// - Escrow does not exist.
-    /// - Escrow status is not `Disputed`.
-    /// - `mentor_pct` > 100.
-    /// Resolve a disputed escrow by splitting funds (admin only).
-    ///
-    /// Auth: Only the admin can resolve disputes.
-    /// The admin address is retrieved from persistent storage.
-    ///
-    /// Panics if:
-    /// - Contract is not initialized
-    /// - Caller is not the admin
-    /// - Caller fails authorization check
-    /// - Escrow does not exist
-    /// - Escrow is not in Disputed status
-    /// - mentor_pct is greater than 100
-    pub fn resolve_dispute(env: Env, escrow_id: u64, release_to_mentor: bool) {
-        // --- Admin auth ---
+    /// # Panics
+    /// - `"Not initialized"` — contract has not been initialized.
+    /// - `"Escrow not found"` — no escrow with the given ID exists.
+    /// - `"Escrow is not in Disputed status"` — escrow is in a non-disputable state.
+    /// - `"mentor_pct must be 0–100"` — percentage is out of range.
+    pub fn resolve_dispute(env: Env, escrow_id: u64, mentor_pct: u32) {
+        if mentor_pct > 100 {
+            panic!("mentor_pct must be 0–100");
+        }
+
+        // Single admin read + extend TTL + auth
         let admin: Address = env.storage().persistent().get(&ADMIN).expect("Not initialized");
         env.storage().persistent().extend_ttl(&ADMIN, ESCROW_TTL_THRESHOLD, ESCROW_TTL_BUMP);
         admin.require_auth();
 
-        // --- Load escrow ---
+        // Single escrow read + extend TTL
         let key = (symbol_short!("ESCROW"), escrow_id);
         env.storage().persistent().extend_ttl(&key, ESCROW_TTL_THRESHOLD, ESCROW_TTL_BUMP);
-
         let mut escrow: Escrow = env.storage().persistent().get(&key).expect("Escrow not found");
 
         if escrow.status != EscrowStatus::Disputed {
             panic!("Escrow is not in Disputed status");
         }
 
+        let total = escrow.amount;
+        // Integer percentage arithmetic; remainder goes to learner to avoid dust.
+        let mentor_amount: i128 = total
+            .checked_mul(mentor_pct as i128)
+            .expect("Overflow")
+            .checked_div(100)
+            .expect("Division error");
+        let learner_amount: i128 = total.checked_sub(mentor_amount).expect("Underflow");
+
         let now = env.ledger().timestamp();
+        let token_client = soroban_sdk::token::Client::new(&env, &escrow.token_address);
 
-        if release_to_mentor {
-            Self::_do_release(&env, &mut escrow, &key);
-            escrow.status = EscrowStatus::Resolved;
-            escrow.resolved_at = now;
-            env.storage().persistent().set(&key, &escrow);
-
-            env.events().publish(
-                (symbol_short!("Escrow"), symbol_short!("disp_res"), escrow_id),
-                (escrow_id, release_to_mentor, escrow.net_amount, 0i128, escrow.token_address.clone(), now),
-            );
-        } else {
-            let token_client = soroban_sdk::token::Client::new(&env, &escrow.token_address);
-            token_client.transfer(
-                &env.current_contract_address(),
-                &escrow.learner,
-                &escrow.amount,
-            );
-            escrow.status = EscrowStatus::Resolved;
-            escrow.net_amount = 0;
-            escrow.platform_fee = escrow.amount; // Repurposed for learner share
-            escrow.resolved_at = now;
-            env.storage().persistent().set(&key, &escrow);
-
-            env.events().publish(
-                (symbol_short!("Escrow"), symbol_short!("disp_res"), escrow_id),
-                (escrow_id, release_to_mentor, 0i128, escrow.amount, escrow.token_address.clone(), now),
-            );
+        if mentor_amount > 0 {
+            token_client.transfer(&env.current_contract_address(), &escrow.mentor, &mentor_amount);
+        }
+        if learner_amount > 0 {
+            token_client.transfer(&env.current_contract_address(), &escrow.learner, &learner_amount);
         }
 
-        // --- Update escrow record ---
-        // Reuse net_amount for mentor's awarded share and platform_fee for
-        // learner's awarded share so callers can inspect the resolution on-chain.
-        let now = env.ledger().timestamp();
+        // Single storage write at the end — mentor share in net_amount,
+        // learner share in platform_fee (repurposed for resolved state).
         escrow.status = EscrowStatus::Resolved;
         escrow.net_amount = mentor_amount;
-        escrow.platform_fee = learner_amount; // repurposed: learner share in resolved state
+        escrow.platform_fee = learner_amount;
         escrow.resolved_at = now;
+        escrow.amount = 0;
         env.storage().persistent().set(&key, &escrow);
 
-        // --- Emit event ---
         env.events().publish(
             (Symbol::new(&env, "Escrow"), Symbol::new(&env, "DisputeResolved"), escrow_id),
             DisputeResolvedEventData {

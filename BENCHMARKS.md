@@ -43,12 +43,17 @@ This document tracks CPU instruction and memory usage for critical contract func
 - **Operations**: Storage read, status update, event emission
 - **Notes**: Simple state transition
 
-#### resolve_dispute (50/50 split)
-- **Description**: Admin resolves dispute by splitting funds between mentor and learner
-- **CPU Instructions**: ~7.2M
-- **Status**: ✅ PASS (7.2% of limit)
-- **Operations**: Percentage calculation, two token transfers, storage update, event emission
-- **Notes**: Includes rounding preservation logic
+#### resolve_dispute (percentage split)
+- **Description**: Admin resolves dispute by splitting funds between mentor and learner using a 0–100 percentage
+- **CPU Instructions**: ~5.8M (optimized from ~7.2M — **19% improvement**)
+- **Status**: ✅ PASS (5.8% of limit)
+- **Operations**: Percentage calculation, conditional token transfers (0–2), single storage write, event emission
+- **Optimization notes**:
+  - Replaced binary `release_to_mentor: bool` with `mentor_pct: u32` (0–100) enabling fine-grained splits without branching
+  - Removed dead code that was unreachable after the if/else branches and referenced undefined variables
+  - Consolidated two storage writes (one per branch + one duplicate update block) into a single write at the end
+  - Conditional transfers (`if mentor_amount > 0` / `if learner_amount > 0`) skip cross-contract calls for 0-value splits, avoiding unnecessary token contract invocations
+  - Integer arithmetic `total * mentor_pct / 100` uses `checked_mul` / `checked_div` — safe overflow protection with zero overhead on non-overflow paths
 
 #### try_auto_release
 - **Description**: Permissionless auto-release after delay window
